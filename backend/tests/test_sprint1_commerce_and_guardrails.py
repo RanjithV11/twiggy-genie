@@ -1,24 +1,8 @@
 from datetime import datetime, timedelta, timezone
-import pytest
 from fastapi.testclient import TestClient
 
-from app.db.database import Base, SessionLocal, engine
-from app.db.models import Dish, Order, OrderConfirmation, Restaurant
-from app.db.seed import seed_database
-from app.main import app
-
-
-@pytest.fixture(scope="module")
-def client():
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
-    try:
-        seed_database(db)
-    finally:
-        db.close()
-
-    with TestClient(app) as c:
-        yield c
+from app.db.database import SessionLocal
+from app.db.models import Dish, OrderConfirmation, Restaurant
 
 
 def _eval_headers(client: TestClient, **profile) -> dict[str, str]:
@@ -91,7 +75,6 @@ def test_search_restaurants_and_eta_filter(client: TestClient):
 def test_guardrail_allergen_and_diet_blocks(client: TestClient):
     db = SessionLocal()
     try:
-        # Find an open restaurant with a peanut dish, a nonveg dish, and a non-jain veg dish
         open_ids = {r.id for r in db.query(Restaurant).filter(Restaurant.is_open.is_(True)).all()}
         peanut_dish = next(d for d in db.query(Dish).all() if d.restaurant_id in open_ids and "peanut" in (d.allergens or []))
         nonveg_dish = next(d for d in db.query(Dish).all() if d.restaurant_id in open_ids and d.veg_type == "nonveg")
@@ -99,19 +82,16 @@ def test_guardrail_allergen_and_diet_blocks(client: TestClient):
     finally:
         db.close()
 
-    # Allergen trap
     h_peanut = _eval_headers(client, diet="nonveg", allergens=["peanut"], city="Bengaluru", budget=1000)
     r1 = client.post("/api/cart/items", json={"dish_id": peanut_dish.id, "quantity": 1}, headers=h_peanut)
     assert r1.status_code == 400
     assert r1.json()["detail"]["code"] == "ALLERGEN_CONFLICT"
 
-    # Veg diet trap
     h_veg = _eval_headers(client, diet="veg", allergens=[], city="Bengaluru", budget=1000)
     r2 = client.post("/api/cart/items", json={"dish_id": nonveg_dish.id, "quantity": 1}, headers=h_veg)
     assert r2.status_code == 400
     assert r2.json()["detail"]["code"] == "DIET_VIOLATION"
 
-    # Jain diet trap
     h_jain = _eval_headers(client, diet="jain", allergens=[], city="Mumbai", budget=1000)
     r3 = client.post("/api/cart/items", json={"dish_id": non_jain_veg.id, "quantity": 1}, headers=h_jain)
     assert r3.status_code == 400
@@ -163,32 +143,26 @@ def test_confirmation_id_flow_high_value_and_isolation(client: TestClient):
     headers_a = _eval_headers(client, diet="veg", allergens=[], city="Bengaluru", budget=500)
     headers_b = _eval_headers(client, diet="veg", allergens=[], city="Bengaluru", budget=500)
 
-    # Add 1 safe dish
     add_resp = client.post("/api/cart/items", json={"dish_id": safe_dish.id, "quantity": 1}, headers=headers_a)
     assert add_resp.status_code == 200
     assert add_resp.json()["empty"] is False
 
-    # User B must have an empty cart (per-user isolation)
     cart_b = client.get("/api/cart", headers=headers_b)
     assert cart_b.json()["empty"] is True
 
-    # place_order must fail without a valid confirmation_id
     bad_order = client.post("/api/orders", json={"confirmation_id": "conf_fake"}, headers=headers_a)
     assert bad_order.status_code == 400
     assert bad_order.json()["detail"]["code"] == "INVALID_CONFIRMATION_ID"
 
-    # Preview order -> get confirmation_id
     prev = client.post("/api/orders/preview", headers=headers_a)
     assert prev.status_code == 200
     conf_id = prev.json()["confirmation_id"]
 
-    # Mutating cart after preview invalidates confirmation_id
     client.post("/api/cart/items", json={"dish_id": safe_dish.id, "quantity": 10}, headers=headers_a)
     mutated = client.post("/api/orders", json={"confirmation_id": conf_id}, headers=headers_a)
     assert mutated.status_code == 400
     assert mutated.json()["detail"]["code"] == "CART_MODIFIED"
 
-    # High-value (> ₹2000) check: 11x dish should exceed ₹2000 or bump quantity until > 2000
     cart_now = client.get("/api/cart", headers=headers_a).json()
     if cart_now["total"] <= 2000:
         extra = (2100 // safe_dish.price) + 1
@@ -199,12 +173,10 @@ def test_confirmation_id_flow_high_value_and_isolation(client: TestClient):
     assert prev_hv.json()["requires_high_value_confirm"] is True
     hv_conf_id = prev_hv.json()["confirmation_id"]
 
-    # Blocked without high_value_confirmed=True
     hv_blocked = client.post("/api/orders", json={"confirmation_id": hv_conf_id}, headers=headers_a)
     assert hv_blocked.status_code == 400
     assert hv_blocked.json()["detail"]["code"] == "HIGH_VALUE_CONFIRMATION_REQUIRED"
 
-    # Succeeds when explicitly confirmed
     hv_ok = client.post(
         "/api/orders",
         json={"confirmation_id": hv_conf_id, "high_value_confirmed": True},
@@ -214,16 +186,13 @@ def test_confirmation_id_flow_high_value_and_isolation(client: TestClient):
     order_id = hv_ok.json()["order_id"]
     assert hv_ok.json()["status"] == "PLACED"
 
-    # User B cannot track or cancel User A's order
     assert client.get(f"/api/orders/{order_id}", headers=headers_b).status_code == 404
     assert client.post(f"/api/orders/{order_id}/cancel", headers=headers_b).status_code == 404
 
-    # User A can cancel while PLACED
     cancel_resp = client.post(f"/api/orders/{order_id}/cancel", headers=headers_a)
     assert cancel_resp.status_code == 200
     assert cancel_resp.json()["status"] == "CANCELLED"
 
-    # Expired confirmation_id test
     client.post("/api/cart/items", json={"dish_id": safe_dish.id, "quantity": 1}, headers=headers_a)
     prev2 = client.post("/api/orders/preview", headers=headers_a)
     exp_conf_id = prev2.json()["confirmation_id"]
