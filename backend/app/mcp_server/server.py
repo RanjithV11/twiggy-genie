@@ -202,7 +202,7 @@ def cancel_order(
 
 
 class MCPBearerAuthASGI:
-    """ASGI wrapper enforcing per-user Bearer token authentication on /mcp."""
+    """ASGI wrapper enforcing per-user Bearer token authentication strictly on /mcp."""
 
     def __init__(self, app):
         self.app = app
@@ -212,7 +212,8 @@ class MCPBearerAuthASGI:
             await self.app(scope, receive, send)
             return
 
-        if scope.get("method", "").upper() == "OPTIONS":
+        path = scope.get("path", "")
+        if not path.startswith("/mcp") or scope.get("method", "").upper() == "OPTIONS":
             await self.app(scope, receive, send)
             return
 
