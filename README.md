@@ -4,7 +4,7 @@ Order food safely from **any MCP-capable AI assistant** (Cursor, Claude Desktop,
 
 ## Live Links
 
-* **Genie Web App:** https://twiggy-genie-production-b7c2fb97.up.railway.app
+* **Genie Web App:** https://enchanting-motivation-production-2f5dda67.up.railway.app
 
 * **Commerce API & Remote MCP Server:** https://twiggy-genie-production-345d2f53.up.railway.app/mcp
 
@@ -77,7 +77,7 @@ npm run dev
 
 ## Test Logins
 
-* **Instant Demo:** Click **⚡ Try Instant Demo** on [Twiggy Genie](https://www.google.com/search?q=https%3A%2F%2Ftwiggy-genie-production-b7c2fb97.up.railway.app) (mints a Bengaluru • Veg • Peanut-free • ₹500 session via `/api/eval/token`).
+* **Instant Demo:** Click **⚡ Try Instant Demo** on [Twiggy Genie](https://www.google.com/search?q=https%3A%2F%2Fenchanting-motivation-production-2f5dda67.up.railway.app) (mints a Bengaluru • Veg • Peanut-free • ₹500 session via `/api/eval/token`).
 
 * Or create any custom account on `/login` with your choice of city, diet, and allergens.
 
