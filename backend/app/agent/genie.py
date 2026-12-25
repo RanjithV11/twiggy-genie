@@ -27,6 +27,11 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "429" in msg or "resource_exhausted" in msg or "rate limit" in msg or "quota" in msg
 
 
+def _is_transient_server_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("503", "unavailable", "high demand", "overloaded", "500", "502", "504", "timeout"))
+
+
 # Tool schemas matching the exact 8 MCP tools at /mcp
 MCP_TOOL_SPECS: list[dict[str, Any]] = [
     {
@@ -224,9 +229,11 @@ class GenieAgent:
         self.max_tool_rounds = max_tool_rounds
 
     async def _call_gemini_with_retry(self, client: genai.Client, *, model: str, contents, config):
-        """Retry automatically on transient 429 rate-limit responses with exponential backoff."""
-        delays = [6, 12, 20]
-        for attempt in range(len(delays) + 1):
+        """Retry automatically on transient 429 rate-limit or 503 high-demand errors."""
+        rate_delays = [6, 12, 20]
+        server_delays = [2, 5, 10]
+        max_retries = 3
+        for attempt in range(max_retries + 1):
             try:
                 return await asyncio.to_thread(
                     client.models.generate_content,
@@ -235,9 +242,13 @@ class GenieAgent:
                     config=config,
                 )
             except Exception as exc:
-                if _is_rate_limit_error(exc) and attempt < len(delays):
-                    await asyncio.sleep(delays[attempt])
-                    continue
+                if attempt < max_retries:
+                    if _is_rate_limit_error(exc):
+                        await asyncio.sleep(rate_delays[attempt])
+                        continue
+                    if _is_transient_server_error(exc):
+                        await asyncio.sleep(server_delays[attempt])
+                        continue
                 raise
 
     async def stream_turn(
@@ -283,7 +294,10 @@ class GenieAgent:
                         yield {"type": "error", "message": f"Gemini error: {exc} | Fallback error: {fb_exc}"}
                         yield {"type": "done", "latency_ms": int((time.perf_counter() - t0) * 1000), "tool_calls_count": 0, "provider": "error"}
                         return
-                yield {"type": "error", "message": f"Gemini API error: {exc}"}
+                if _is_transient_server_error(exc) or _is_rate_limit_error(exc):
+                    yield {"type": "error", "message": "Gemini is briefly busy (high demand). Your cart is saved — please send your message again in a few seconds."}
+                else:
+                    yield {"type": "error", "message": f"Gemini API error: {exc}"}
                 yield {"type": "done", "latency_ms": int((time.perf_counter() - t0) * 1000), "tool_calls_count": 0, "provider": "gemini"}
                 return
 
