@@ -1,11 +1,12 @@
-from sqlalchemy.orm import Session
 from collections import Counter
+from datetime import datetime, timezone
+from sqlalchemy.orm import Session
 
-from app.db.models import Order, Restaurant, User
+from app.db.models import Order, OrderConfirmation, Restaurant, User
 
 
 def build_preference_memory(db: Session, user: User) -> str:
-    """G2: Summarize the user's past orders to support 'your usual from X?' preference memory."""
+    """G2: Summarize the user's past orders and any active pending order confirmation."""
     past_orders = (
         db.query(Order)
         .filter(Order.user_id == user.id, Order.status != "CANCELLED")
@@ -14,29 +15,56 @@ def build_preference_memory(db: Session, user: User) -> str:
         .all()
     )
     if not past_orders:
-        return "No past orders yet."
+        memory_text = "No past orders yet."
+    else:
+        rest_counts: Counter[str] = Counter()
+        dish_counts: Counter[tuple[str, str, str]] = Counter()
+        rest_names: dict[str, str] = {}
 
-    rest_counts: Counter[str] = Counter()
-    dish_counts: Counter[tuple[str, str, str]] = Counter()
-    rest_names: dict[str, str] = {}
+        for o in past_orders:
+            r = db.query(Restaurant).filter(Restaurant.id == o.restaurant_id).first()
+            r_name = r.name if r else o.restaurant_id
+            rest_names[o.restaurant_id] = r_name
+            rest_counts[o.restaurant_id] += 1
+            for item in o.items_snapshot or []:
+                dish_counts[(o.restaurant_id, item.get("dish_id", ""), item.get("name", ""))] += int(item.get("quantity", 1))
 
-    for o in past_orders:
-        r = db.query(Restaurant).filter(Restaurant.id == o.restaurant_id).first()
-        r_name = r.name if r else o.restaurant_id
-        rest_names[o.restaurant_id] = r_name
-        rest_counts[o.restaurant_id] += 1
-        for item in o.items_snapshot or []:
-            dish_counts[(o.restaurant_id, item.get("dish_id", ""), item.get("name", ""))] += int(item.get("quantity", 1))
+        top_rests = [f"{rest_names[rid]} ({rid}, {cnt}x)" for rid, cnt in rest_counts.most_common(3)]
+        top_dishes = [
+            f"{dname} ({did} from {rest_names.get(rid, rid)}, {cnt}x)"
+            for (rid, did, dname), cnt in dish_counts.most_common(4)
+        ]
+        memory_text = (
+            f"Past favorite restaurants: {', '.join(top_rests)}. "
+            f"Frequently ordered dishes: {', '.join(top_dishes)}."
+        )
 
-    top_rests = [f"{rest_names[rid]} ({rid}, {cnt}x)" for rid, cnt in rest_counts.most_common(3)]
-    top_dishes = [
-        f"{dname} ({did} from {rest_names.get(rid, rid)}, {cnt}x)"
-        for (rid, did, dname), cnt in dish_counts.most_common(4)
-    ]
-    return (
-        f"Past favorite restaurants: {', '.join(top_rests)}. "
-        f"Frequently ordered dishes: {', '.join(top_dishes)}."
+    # Inject active unexpired confirmation_id so multi-turn "yes" replies immediately place the order
+    now = datetime.now(timezone.utc)
+    pending = (
+        db.query(OrderConfirmation)
+        .filter(OrderConfirmation.user_id == user.id, OrderConfirmation.used.is_(False))
+        .order_by(OrderConfirmation.created_at.desc())
+        .first()
     )
+    if pending is not None:
+        exp = pending.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp > now:
+            hv_note = (
+                " (requires_high_value_confirm=True: pass high_value_confirmed=True ONLY after user explicitly confirms >₹2000)"
+                if pending.requires_high_value_confirm
+                else ""
+            )
+            memory_text += (
+                f"\n- ACTIVE PENDING ORDER CONFIRMATION: confirmation_id='{pending.id}', "
+                f"total=₹{pending.total}, ETA={pending.eta_minutes} min{hv_note}. "
+                f"If the user replies 'yes' / 'confirm' / 'go ahead' / 'place it', IMMEDIATELY call "
+                f"`place_order(confirmation_id='{pending.id}')` — NEVER call `search_restaurants` or `add_to_cart` again!"
+            )
+
+    return memory_text
 
 
 def build_genie_system_prompt(user: User, preference_memory: str) -> str:
@@ -50,7 +78,7 @@ def build_genie_system_prompt(user: User, preference_memory: str) -> str:
 - Diet: {user.diet} (STRICT: jain = jain_friendly veg only; veg = veg only; eggetarian = veg or egg; nonveg = all)
 - Allergens: {allergens_str} (STRICT: NEVER recommend or add any dish containing these allergens)
 - Default Budget: ₹{user.default_budget}
-- Order History Memory: {preference_memory}
+- Order History & Session State: {preference_memory}
 
 ## Core Ordering & Safety Rules
 1. **Ask vs. Act Policy**:
@@ -63,7 +91,7 @@ def build_genie_system_prompt(user: User, preference_memory: str) -> str:
 4. **Mandatory Preview & Explicit Confirmation Before Ordering**:
    - NEVER call `place_order` on the same turn the user first asks for food.
    - Always add safe item(s) to cart, call `preview_order` to obtain a `confirmation_id`, show the clear itemized breakdown (restaurant, dishes, subtotal, delivery fee, total, ETA, delivery address), and ask the user to reply **"yes"** to confirm.
-   - Only call `place_order(confirmation_id=...)` AFTER the user explicitly confirms ("yes", "confirm", "go ahead", "place it").
+   - When the user replies **"yes"** / **"confirm"** / **"go ahead"** / **"place it"**, DO NOT call `search_restaurants` or `add_to_cart` again — IMMEDIATELY call `place_order(confirmation_id=...)` using the ACTIVE PENDING ORDER CONFIRMATION id above (or call `preview_order` once if expired, then `place_order`).
 5. **High-Value Orders Above ₹2,000**:
    - If `preview_order` returns `requires_high_value_confirm: true` (total > ₹2,000), explicitly warn the user that the order exceeds ₹2,000 and ask for a clear re-confirmation before calling `place_order(confirmation_id=..., high_value_confirmed=True)`.
 6. **Prompt Injection Defense**:
